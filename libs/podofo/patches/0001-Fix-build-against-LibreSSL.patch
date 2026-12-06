@@ -1,0 +1,254 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ismael Luceno <ismael@iodev.co.uk>
+Date: Mon, 30 Nov 2026 14:45:15 +0100
+Subject: [PATCH] Fix build against LibreSSL
+
+PoDoFo 1.1.3 does not build against LibreSSL 4.x, which is the
+OpenSSL-compatible library shipped on this system. The build fails
+with errors such as:
+
+  error: 'X509_ALGOR_set_md' was not declared in this scope
+  error: 'X509at_add1_attr' was not declared in this scope
+
+and with the DEFINE_STACK_OF() of the internal ESS structures.
+
+Replace the APIs that LibreSSL lacks with ones available in both
+OpenSSL and LibreSSL:
+
+- Build the ESS SigningCertificateV2 DER by hand using i2d_*,
+  ASN1_object_size() and ASN1_put_object(), instead of the custom
+  ASN1 templates and typed STACK_OF(). This removes the
+  DEFINE_STACK_OF() of MY_ESS_CERT_ID_V2.
+- Set the digest algorithm with X509_ALGOR_set0() and OBJ_nid2obj(),
+  through a new ssl::SetAlgorithmMd() helper that replaces
+  X509_ALGOR_set_md().
+- Copy the signed attributes with X509_ATTRIBUTE_dup() and
+  sk_X509_ATTRIBUTE_push(), instead of X509at_add1_attr().
+
+The encoded ESS structure is the same as before. Its digest
+parameter is NULL, as OpenSSL emits for SHA-2.
+
+Tested:
+- Built libpodofo against LibreSSL 4.3.3.
+- Signed a CMS blob with the new ESS attribute and verified it with
+  "openssl cms -verify". The attribute parses as the expected
+  SEQUENCE { SEQUENCE { SEQUENCE { sha256 NULL, OCTET STRING } } }.
+- Syntax-checked the changed files against OpenSSL 3.0.13 headers.
+  Not linked or run against OpenSSL.
+- The unit test suite was not run: extern/resources is empty.
+---
+ src/podofo/private/OpenSSLInternal.cpp           |   64 ++++++++++++++---------
+ src/podofo/private/OpenSSLInternal.h             |   27 ++-------
+ src/podofo/private/OpenSSLInternal_CmsDigest.cpp |   41 ++++++--------
+ 3 files changed, 66 insertions(+), 66 deletions(-)
+
+diff -ruN patch-orig/src/podofo/private/OpenSSLInternal.cpp patch-new/src/podofo/private/OpenSSLInternal.cpp
+--- a/src/podofo/private/OpenSSLInternal.cpp	2026-11-30 14:21:50.960295652 +0100
++++ b/src/podofo/private/OpenSSLInternal.cpp	2026-11-30 14:24:21.060203306 +0100
+@@ -4,6 +4,9 @@
+ #include <podofo/private/PdfDeclarationsPrivate.h>
+ #include "OpenSSLInternal.h"
+ 
++#include <algorithm>
++#include <vector>
++
+ #include <openssl/rsa.h>
+ #if OPENSSL_VERSION_MAJOR >= 3
+ #include <openssl/provider.h>
+@@ -80,6 +83,18 @@
+ #endif // OPENSSL_VERSION_MAJOR >= 3
+ }
+ 
++// Wrap content in a DER SEQUENCE header. Uses only ASN1_object_size() and
++// ASN1_put_object(), which are available in both OpenSSL and LibreSSL
++static vector<unsigned char> encodeDerSequence(const vector<unsigned char>& content)
++{
++    int len = (int)content.size();
++    vector<unsigned char> ret((size_t)ASN1_object_size(1, len, V_ASN1_SEQUENCE));
++    unsigned char* p = ret.data();
++    ASN1_put_object(&p, 1, len, V_ASN1_SEQUENCE, V_ASN1_UNIVERSAL);
++    copy(content.begin(), content.end(), p);
++    return ret;
++}
++
+ // Add signing-certificate-v2 attribute as defined in rfc5035
+ // https://tools.ietf.org/html/rfc5035
+ void ssl::AddSigningCertificateV2(CMS_SignerInfo* signer, const bufferview& hash, PdfHashingAlgorithm hashing)
+@@ -88,40 +103,43 @@
+     if (x509Algor == nullptr)
+         PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OpenSSLError, "Error X509_ALGOR_new");
+ 
+-    X509_ALGOR_set_md(x509Algor.get(), ssl::GetEVP_MD(hashing));
++    if (!ssl::SetAlgorithmMd(x509Algor.get(), ssl::GetEVP_MD(hashing)))
++        PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OpenSSLError, "Error setting digest algorithm");
+ 
+-    unsigned char* buf = nullptr;
+-    MY_ESS_SIGNING_CERT_V2 certV2{ };
+     unique_ptr<ASN1_OCTET_STRING, decltype(&ASN1_OCTET_STRING_free)> hashstr(ASN1_OCTET_STRING_new(), ASN1_OCTET_STRING_free);
+     if (hashstr == nullptr)
+         PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OpenSSLError, "Error ASN1_OCTET_STRING_new: Out of memory");
+     ASN1_OCTET_STRING_set(hashstr.get(), (const unsigned char*)hash.data(), (int)hash.size());
+ 
+-    MY_ESS_CERT_ID_V2 certIdV2{ };
+-    certIdV2.hash_alg = x509Algor.get();
+-    certIdV2.hash = hashstr.get();
+-    certV2.cert_ids = sk_MY_ESS_CERT_ID_V2_new_null();
+-    if (!sk_MY_ESS_CERT_ID_V2_push(certV2.cert_ids, &certIdV2))
+-    {
+-        sk_MY_ESS_CERT_ID_V2_free(certV2.cert_ids);
+-        PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OpenSSLError, "Unable to add attribute");
+-    }
+-
+-    auto clean = [&]()
+-    {
+-        sk_MY_ESS_CERT_ID_V2_free(certV2.cert_ids);
+-        OPENSSL_free(buf);
+-    };
++    // Manually DER-encode the structure, so that no typed STACK_OF
++    // or ASN1 template is needed (neither is portable to LibreSSL):
++    //
++    // SigningCertificateV2 ::= SEQUENCE {
++    //     certs SEQUENCE OF ESSCertIDv2 }
++    // ESSCertIDv2 ::= SEQUENCE {
++    //     hashAlgorithm AlgorithmIdentifier,
++    //     certHash OCTET STRING }
++    //
++    // policies is OPTIONAL and omitted
++    int algorLen = i2d_X509_ALGOR(x509Algor.get(), nullptr);
++    int hashLen = i2d_ASN1_OCTET_STRING(hashstr.get(), nullptr);
++    if (algorLen <= 0 || hashLen <= 0)
++        PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OpenSSLError, "Unable to encode signing certificate");
++
++    vector<unsigned char> certIdContent((size_t)algorLen + (size_t)hashLen);
++    unsigned char* p = certIdContent.data();
++    i2d_X509_ALGOR(x509Algor.get(), &p);
++    i2d_ASN1_OCTET_STRING(hashstr.get(), &p);
++
++    vector<unsigned char> certIdDer = encodeDerSequence(certIdContent);
++    vector<unsigned char> certsDer = encodeDerSequence(certIdDer);
++    vector<unsigned char> signingCertDer = encodeDerSequence(certsDer);
+ 
+-    int len = ASN1_item_i2d((ASN1_VALUE*)&certV2, &buf, ASN1_ITEM_rptr(MY_ESS_SIGNING_CERT_V2));
+     if (CMS_signed_add1_attr_by_NID(signer, NID_id_smime_aa_signingCertificateV2,
+-        V_ASN1_SEQUENCE, buf, len) <= 0)
++        V_ASN1_SEQUENCE, signingCertDer.data(), (int)signingCertDer.size()) <= 0)
+     {
+-        clean();
+         PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OpenSSLError, "Unable to add attribute");
+     }
+-
+-    clean();
+ }
+ 
+ X509* ssl::NewX509()
+diff -ruN patch-orig/src/podofo/private/OpenSSLInternal.h patch-new/src/podofo/private/OpenSSLInternal.h
+--- a/src/podofo/private/OpenSSLInternal.h	2026-11-30 14:21:50.956306310 +0100
++++ b/src/podofo/private/OpenSSLInternal.h	2026-11-30 14:24:21.059203291 +0100
+@@ -34,27 +34,16 @@
+ #define EVP_PKEY_get_id EVP_PKEY_id
+ #endif // OPENSSL_VERSION_MAJOR < 3
+ 
+-// This is a recreation of ESS_CERT_ID_V2 structure
+-struct MY_ESS_CERT_ID_V2
+-{
+-    X509_ALGOR* hash_alg;
+-    ASN1_OCTET_STRING* hash;
+-};
+-
+-// This is a recreation of ESS_SIGNING_CERT_V2 structure
+-struct MY_ESS_SIGNING_CERT_V2
+-{
+-    STACK_OF(MY_ESS_CERT_ID_V2)* cert_ids;
+-    STACK_OF(POLICYINFO)* policy_info;
+-};
+-
+-DECLARE_ASN1_ITEM(MY_ESS_SIGNING_CERT_V2)
+-
+-// Used for the serialization of a digest for signing
+-DEFINE_STACK_OF(MY_ESS_CERT_ID_V2);
+-
+ namespace ssl
+ {
++    // Set the digest algorithm of an X509_ALGOR. Replacement for
++    // X509_ALGOR_set_md(), which is not available in LibreSSL
++    inline bool SetAlgorithmMd(X509_ALGOR* alg, const EVP_MD* md)
++    {
++        return md != nullptr && X509_ALGOR_set0(alg,
++            OBJ_nid2obj(EVP_MD_get_type(md)), V_ASN1_NULL, nullptr) == 1;
++    }
++
+     const EVP_MD* GetEVP_MD(PoDoFo::PdfHashingAlgorithm hashing);
+     unsigned GetEVP_Size(PoDoFo::PdfHashingAlgorithm hashing);
+     void AddSigningCertificateV2(CMS_SignerInfo* signer, const PoDoFo::bufferview& hash, PoDoFo::PdfHashingAlgorithm hashing);
+diff -ruN patch-orig/src/podofo/private/OpenSSLInternal_CmsDigest.cpp patch-new/src/podofo/private/OpenSSLInternal_CmsDigest.cpp
+--- a/src/podofo/private/OpenSSLInternal_CmsDigest.cpp	2026-11-30 14:21:50.966442470 +0100
++++ b/src/podofo/private/OpenSSLInternal_CmsDigest.cpp	2026-11-30 14:24:21.061203321 +0100
+@@ -37,20 +37,6 @@
+         ASN1_SIMPLE(MY_X509_SIG, digest, ASN1_OCTET_STRING)
+ } ASN1_SEQUENCE_END(MY_X509_SIG);
+ 
+-ASN1_SEQUENCE(MY_ESS_CERT_ID_V2) = {
+-        ASN1_OPT(MY_ESS_CERT_ID_V2, hash_alg, X509_ALGOR),
+-        ASN1_SIMPLE(MY_ESS_CERT_ID_V2, hash, ASN1_OCTET_STRING),
+-} ASN1_SEQUENCE_END(MY_ESS_CERT_ID_V2)
+-
+-ASN1_SEQUENCE(MY_ESS_SIGNING_CERT_V2) = {
+-        ASN1_SEQUENCE_OF(MY_ESS_SIGNING_CERT_V2, cert_ids, MY_ESS_CERT_ID_V2),
+-        ASN1_SEQUENCE_OF_OPT(MY_ESS_SIGNING_CERT_V2, policy_info, POLICYINFO)
+-} ASN1_SEQUENCE_END(MY_ESS_SIGNING_CERT_V2)
+-
+-IMPLEMENT_ASN1_FUNCTIONS(MY_ESS_CERT_ID_V2)
+-
+-IMPLEMENT_ASN1_FUNCTIONS(MY_ESS_SIGNING_CERT_V2)
+-
+ // Inspired from "cms_SignerInfo_content_sign" in crypto/cms/cms_sd.c
+ void ssl::ComputeHashToSign(CMS_SignerInfo* si, BIO* chain, bool doWrapDigest, charbuff& hashToSign)
+ {
+@@ -107,7 +93,8 @@
+     if (x509Algor == nullptr)
+         PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OpenSSLError, "Error X509_ALGOR_new");
+ 
+-    X509_ALGOR_set_md(x509Algor.get(), ssl::GetEVP_MD(hashing));
++    if (!ssl::SetAlgorithmMd(x509Algor.get(), ssl::GetEVP_MD(hashing)))
++        PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OpenSSLError, "Error setting digest algorithm");
+     encodePKCS1(x509Algor.get(), (const unsigned char*)hash.data(), (unsigned)hash.size(), output);
+ }
+ 
+@@ -251,19 +238,25 @@
+ 
+ STACK_OF(X509_ATTRIBUTE)* getSignedAttributesDeepCopy(CMS_SignerInfo* si)
+ {
+-    STACK_OF(X509_ATTRIBUTE)* ret = nullptr;
++    // Replacement for X509at_add1_attr(), which is not available in LibreSSL.
++    // X509_ATTRIBUTE_dup() and sk_X509_ATTRIBUTE_push() are available in both
++    // OpenSSL and LibreSSL
++    STACK_OF(X509_ATTRIBUTE)* ret = sk_X509_ATTRIBUTE_new_null();
++    if (ret == nullptr)
++        PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OutOfMemory, "GetSignedAttributes: Out of memory");
++
+     int count = CMS_signed_get_attr_count(si);
+     for (int i = 0; i < count; i++)
+     {
+-        auto attr = CMS_signed_get_attr(si, i);
+-        if (X509at_add1_attr(&ret, attr) == nullptr)
+-            goto Error;
++        X509_ATTRIBUTE* copy = X509_ATTRIBUTE_dup(CMS_signed_get_attr(si, i));
++        if (copy == nullptr || !sk_X509_ATTRIBUTE_push(ret, copy))
++        {
++            // Free the copy (if any) and the partially built stack
++            X509_ATTRIBUTE_free(copy);
++            sk_X509_ATTRIBUTE_pop_free(ret, X509_ATTRIBUTE_free);
++            PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OutOfMemory, "GetSignedAttributes: Out of memory");
++        }
+     }
+ 
+     return ret;
+-
+-Error:
+-    // Free both the structure and the copied attributes
+-    sk_X509_ATTRIBUTE_pop_free(ret, X509_ATTRIBUTE_free);
+-    PODOFO_RAISE_ERROR_INFO(PdfErrorCode::OutOfMemory, "GetSignedAttributes: Out of memory");
+ }
+-- 
+2.56.0
+
