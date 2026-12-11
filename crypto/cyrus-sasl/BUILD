@@ -9,6 +9,9 @@ fi &&
 # Old-style function declarations go against new compiler defaults.
 force_dialect gnu89 &&
 
+LDFLAGS="$LDFLAGS $(pkg-config --libs libcrypt)" &&
+CFLAGS="$CFLAGS $(pkg-config --cflags libcrypt)" &&
+
 OPTS="$OPTS \
   $CS_PLAIN \
   $CS_LOGIN \
