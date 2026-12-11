@@ -1,0 +1,69 @@
+diff -ru vixie-cron-4.1/entry.c vixie-cron-4.1.fix/entry.c
+--- vixie-cron-4.1/entry.c	2026-12-11 22:00:31.549411569 +0100
++++ vixie-cron-4.1.fix/entry.c	2026-12-11 21:51:22.676115025 +0100
+@@ -69,7 +69,7 @@
+  * otherwise return a pointer to a new entry.
+  */
+ entry *
+-load_entry(FILE *file, void (*error_func)(), struct passwd *pw, char **envp) {
++load_entry(FILE *file, void (*error_func)(const char*), struct passwd *pw, char **envp) {
+ 	/* this function reads one crontab entry -- the next -- from a file.
+ 	 * it skips any leading blank lines, ignores comments, and returns
+ 	 * NULL if for any reason the entry can't be read and parsed.
+diff -ru vixie-cron-4.1/funcs.h vixie-cron-4.1.fix/funcs.h
+--- vixie-cron-4.1/funcs.h	2026-12-11 22:00:31.533411459 +0100
++++ vixie-cron-4.1.fix/funcs.h	2026-12-11 21:50:49.892465882 +0100
+@@ -68,7 +68,7 @@
+ user		*load_user(int, struct passwd *, const char *),
+ 		*find_user(cron_db *, const char *);
+ 
+-entry		*load_entry(FILE *, void (*)(), struct passwd *, char **);
++entry		*load_entry(FILE *, void (*)(const char*), struct passwd *, char **);
+ 
+ FILE		*cron_popen(char *, char *, struct passwd *);
+ 
+diff -ru vixie-cron-4.1/misc.c vixie-cron-4.1.fix/misc.c
+--- vixie-cron-4.1/misc.c	2026-12-11 22:00:31.562411658 +0100
++++ vixie-cron-4.1.fix/misc.c	2026-12-11 21:56:46.102978291 +0100
+@@ -274,7 +274,7 @@
+ 	char buf[3*MAX_FNAME];
+ 	const char *pidfile;
+ 	char *ep;
+-	long otherpid;
++	long otherpid = -1;
+ 	ssize_t num;
+ 
+ 	if (closeflag) {
+@@ -589,10 +589,7 @@
+  *	heavily ascii-dependent.
+  */
+ void
+-mkprint(dst, src, len)
+-	char *dst;
+-	unsigned char *src;
+-	int len;
++mkprint(char *dst, unsigned char *src, int len)
+ {
+ 	/*
+ 	 * XXX
+@@ -623,9 +620,7 @@
+  *	returns a pointer to malloc'd storage, you must call free yourself.
+  */
+ char *
+-mkprints(src, len)
+-	unsigned char *src;
+-	unsigned int len;
++mkprints(unsigned char *src, unsigned int len)
+ {
+ 	char *dst = malloc(len*4 + 1);
+ 
+@@ -640,8 +635,7 @@
+  * 1234567890123456789012345678901234567
+  */
+ char *
+-arpadate(clock)
+-	time_t *clock;
++arpadate(time_t *clock)
+ {
+ 	time_t t = clock ? *clock : time((TIME_T) 0);
+ 	struct tm tm = *localtime(&t);
